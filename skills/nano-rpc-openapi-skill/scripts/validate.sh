@@ -26,12 +26,18 @@ done
 
 jq -e '.openapi and .paths and .components' "${SCHEMA_FILE}" >/dev/null 2>&1 || fail 'invalid OpenAPI schema JSON or missing .openapi/.paths/.components'
 jq -e '.paths["/proxy"].post.requestBody.content["application/json"].schema.oneOf | length == 9' "${SCHEMA_FILE}" >/dev/null 2>&1 || fail 'OpenAPI schema missing the nine read-only action variants on post:/proxy'
-for action in block_count version account_balance account_info account_history receivable block_info account_key account_representative; do
-  jq -e --arg a "${action}" '[.components.schemas[] | .properties.action.enum[0]] | index($a)' "${SCHEMA_FILE}" >/dev/null 2>&1 || fail "OpenAPI schema missing action: ${action}"
-done
-if jq -e '[.components.schemas[] | .properties.action.enum[0]] | map(select(test("^(send|receive|process|work_generate|wallet_)"))) | length > 0' "${SCHEMA_FILE}" >/dev/null 2>&1; then
-  fail 'OpenAPI schema must not expose write actions'
-fi
+# Every action enum value of every variant that oneOf actually references must match the read-only list
+# exactly, so an extra enum value (e.g. a write action appended after a read one) fails validation.
+expected_actions='["account_balance","account_history","account_info","account_key","account_representative","block_count","block_info","receivable","version"]'
+actual_actions="$(jq -c '. as $doc
+  | [.paths["/proxy"].post.requestBody.content["application/json"].schema.oneOf[]
+     | ."$ref" // error("oneOf variant without $ref")
+     | ltrimstr("#/components/schemas/") as $name
+     | ($doc.components.schemas[$name] // error("unresolved $ref: \($name)"))
+     | .properties.action.enum // error("variant \($name) has no action enum")
+     | if length == 0 then error("variant \($name) has an empty action enum") else .[] end]
+  | sort' "${SCHEMA_FILE}" 2>&1)" || fail "cannot read action enums: ${actual_actions}"
+[[ "${actual_actions}" == "${expected_actions}" ]] || fail "OpenAPI action enums must be exactly the nine read-only actions; got ${actual_actions}"
 
 rg -q '^name:\s*nano-rpc-openapi-skill\s*$' "${SKILL_FILE}" || fail 'invalid skill name'
 rg -q '^description:\s*.+' "${SKILL_FILE}" || fail 'missing description'
